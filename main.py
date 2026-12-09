@@ -2,8 +2,9 @@
 
 Paper money only: it trades the harness's replayed pump.fun bonding curves with
 the 10 SOL the harness grants, never real funds. Strategy: early-momentum
-sniping with a single fixed stake and hard exits (see STRATEGY.md). A pacing
-probe keeps the run above the 20-coin guardrail when qualifying entries lag.
+sniping with a fixed stake, pyramiding into strength, and hard exits
+(see STRATEGY.md). A pacing probe keeps the run above the 20-coin guardrail
+when qualifying entries lag.
 
 The grader runs `python3 -P -s /bot/main.py` with PYTHONHASHSEED=0. The bot speaks
 the replay protocol on stdin/stdout through vendor/makefun_bot.py: one hello, one
@@ -32,12 +33,15 @@ EARLY_NET_SOL = 0.3
 EARLY_BUYERS = 20
 MIN_RQ_SOL = 2.0
 MAX_RQ_SOL = 80.0
-# --- sizing (SOL): one fixed stake per coin, no adds, no re-entry. ---
+# --- sizing (SOL): first buy STAKE_SOL, pyramid adds of ADD_SOL while the ---
+# --- position is up and the price keeps stepping up, to STAKE_SOL total. ---
 STAKE_SOL = 0.5
+ADD_SOL = 0.1
 MIN_BUY_SOL = 0.01
 MAX_EXPOSURE_SOL = 3.0
 BUY_SLIP_BPS = 1500
 SELL_SLIP_BPS = 10000
+ADD_WINDOW = 30
 # --- exits ---
 STOP_LOSS = 0.20
 TRAIL_ARM = 0.10
@@ -57,13 +61,15 @@ MAX_PROBES = 1
 class Tape:
     """One curve's tape since creation, in first-seen order."""
 
-    __slots__ = ("created", "entries", "last_exit",
+    __slots__ = ("created", "entries", "last_exit", "trades",
                  "birth_price", "birth_net", "birth_buyers")
 
     def __init__(self):
         self.created = None  # slot of its CreateEvent, None until seen
         self.entries = 0  # positions opened on this curve
         self.last_exit = -10**12  # slot of the last exit of a filled position
+        # Short rolling tape for the pyramid flow check: (slot, is_buy, sol).
+        self.trades = []
         self.birth_price = -1.0  # price of its first recorded trade
         self.birth_net = 0.0  # net SOL (buys minus sells) since creation
         self.birth_buyers = set()  # distinct wallets that bought since creation
@@ -72,9 +78,10 @@ class Tape:
 class Held:
     """One open position and its exit bookkeeping."""
 
-    __slots__ = ("opened", "peak", "invested", "exiting", "filled", "last_value")
+    __slots__ = ("opened", "peak", "invested", "exiting", "filled",
+                 "last_add_price", "last_value")
 
-    def __init__(self, opened, invested):
+    def __init__(self, opened, invested, last_add_price):
         self.opened = opened
         # Best value/cost multiple seen (not SOL): a multiple survives partial
         # sells and later adds, an absolute SOL peak does not.
@@ -82,6 +89,7 @@ class Held:
         self.invested = invested  # SOL sent in buys for this position
         self.exiting = False
         self.filled = False  # some buy of this position filled
+        self.last_add_price = last_add_price  # price the last buy was decided at
         self.last_value = 0.0
 
 
@@ -113,6 +121,17 @@ def early_signal(t, now, price, rq_sol):
     if t.birth_net < EARLY_NET_SOL or len(t.birth_buyers) < EARLY_BUYERS:
         return False
     return True
+
+
+def flow(t, now, w):
+    """Net recorded SOL (buys minus sells) over the last w slots."""
+    net = 0.0
+    for i in range(len(t.trades) - 1, -1, -1):
+        slot, is_buy, sol = t.trades[i]
+        if slot <= now - w:
+            break
+        net += sol if is_buy else -sol
+    return net
 
 
 def close_value(tokens, vq, vt, tx_sol):
@@ -159,7 +178,17 @@ def on_batch(state, batch):
             t.birth_net += sol if e["is_buy"] else -sol
             if e["is_buy"]:
                 t.birth_buyers.add(e["user"])
+            t.trades.append((e["slot"], bool(e["is_buy"]), sol))
             traded[mint] = True
+    # Prune the rolling tapes to the longest lookback we use.
+    keep = ADD_WINDOW + 5
+    for mint in traded:
+        t = TAPES[mint]
+        cut = 0
+        while cut < len(t.trades) and t.trades[cut][0] <= now - keep:
+            cut += 1
+        if cut:
+            del t.trades[:cut]
     marks = {m["mint"]: m for m in batch["marks"]}
     pending_by_mint = {}
     pending_sell = {}
@@ -239,8 +268,7 @@ def on_batch(state, batch):
         if not selling:
             PROBES[mint] = True
 
-    # Then entries, in the order the batch traded the coins: one fixed stake
-    # per qualifying coin, never a second entry on the same curve.
+    # Then entries and pyramid adds, in the order the batch traded the coins.
     free = state.free_cash_lamports() / LAMPORTS
     slots_left = state.hello["caps"]["max_open_positions"] - state.committed_position_count()
     exposure = 0.0
@@ -254,19 +282,42 @@ def on_batch(state, batch):
         curve = state.curves.get(mint)
         if curve is None or curve.complete:
             continue
-        if mint in pending_by_mint or mint in PROBES or mint in HELD:
+        if mint in pending_by_mint or mint in PROBES:
             continue
         t = TAPES[mint]
-        if slots_left <= 0:
-            continue
-        if t.entries >= MAX_ENTRIES or now - t.last_exit < COOLDOWN_SLOTS:
-            continue
+        h = HELD.get(mint)
         price = curve.virtual_quote_reserves / curve.virtual_token_reserves
         rq_sol = curve.real_quote_reserves / LAMPORTS
-        if not early_signal(t, now, price, rq_sol):
-            continue
+        if h is None:
+            if slots_left <= 0:
+                continue
+            if t.entries >= MAX_ENTRIES or now - t.last_exit < COOLDOWN_SLOTS:
+                continue
+            if not early_signal(t, now, price, rq_sol):
+                continue
+            want = STAKE_SOL
+            is_new = True
+        else:
+            # Pyramid into strength only: the position is up, the price stepped
+            # up from the last add, and net SOL still flows in. This matters
+            # most when the first buy was clamped by the 1% size cap.
+            if h.exiting or not h.filled:
+                continue
+            if h.invested >= STAKE_SOL - MIN_BUY_SOL:
+                continue
+            pos = state.positions.get(mint)
+            if pos is None:
+                continue
+            if price < h.last_add_price:
+                continue
+            if h.last_value < int(pos.cost_lamports) / LAMPORTS:
+                continue
+            if flow(t, now, ADD_WINDOW) <= 0:
+                continue
+            want = min(ADD_SOL, STAKE_SOL - h.invested)
+            is_new = False
         cap_sol = state.max_buy_lamports(mint) / LAMPORTS
-        amount = min(cap_sol, STAKE_SOL, MAX_EXPOSURE_SOL - exposure)
+        amount = min(cap_sol, want, MAX_EXPOSURE_SOL - exposure)
         if amount > free - tx:
             amount = free - tx
         if amount < MIN_BUY_SOL:
@@ -276,9 +327,13 @@ def on_batch(state, batch):
                        "max_slippage_bps": BUY_SLIP_BPS})
         free -= amount + tx
         exposure += amount
-        HELD[mint] = Held(opened=now, invested=amount)
-        t.entries += 1
-        slots_left -= 1
+        if is_new:
+            HELD[mint] = Held(opened=now, invested=amount, last_add_price=price)
+            t.entries += 1
+            slots_left -= 1
+        else:
+            h.invested += amount
+            h.last_add_price = price
 
     # Guardrail pacing: open a probe when our fills or coins lag the pace.
     if (len(PROBES) < MAX_PROBES and slots_left > 0

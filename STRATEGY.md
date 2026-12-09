@@ -5,8 +5,8 @@ replayed pump.fun bonding curves, never shorts, never uses leverage.
 
 ## Entry
 
-One fixed stake of 0.5 SOL per coin, at most one entry per curve, never a
-second entry. A coin qualifies only within its first 300 slots after creation
+One stake of 0.5 SOL per coin, at most one entry per curve, never a second
+entry. A coin qualifies only within its first 300 slots after creation
 and only when it already ran hard on broad early demand:
 
 - price at least 3x its first recorded trade (up 200%);
@@ -15,7 +15,11 @@ and only when it already ran hard on broad early demand:
 - real SOL reserves between 2 and 80 SOL.
 
 The buy is capped at 1% of the coin's real SOL reserves (the harness's size
-cap), so a thin coin takes less than the full stake. Chosen on the dev window
+cap), so a thin coin takes less than the full stake. While the position is up,
+the price keeps stepping up from the last buy, and net SOL still flows in over
+the last 30 slots, the bot adds 0.1 SOL at a time up to 0.5 SOL total: this
+matters most when the first buy was clamped by the size cap, and it only ever
+adds into strength, never into a loser. Chosen on the dev window
 with the kit's local replay (offline sweep): chasing every coin loses money,
 and buying after a run that few wallets drove loses money too; only a hard
 run on broad demand, bought once and exited fast, came out ahead on the dev
