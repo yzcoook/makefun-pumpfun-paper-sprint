@@ -1,42 +1,38 @@
-# Strategy: short-window momentum, small stakes, hard exits
+# Strategy: early-momentum sniping, one fixed stake, hard exits
 
 Paper money only. The bot starts with the harness's 10 SOL, trades only the
 replayed pump.fun bonding curves, never shorts, never uses leverage.
 
 ## Entry
 
-A curve becomes a buy candidate when, over the last 30 slots:
+One fixed stake of 0.5 SOL per coin, at most one entry per curve, never a
+second entry. A coin qualifies only within its first 300 slots after creation
+and only when it already ran hard on broad early demand:
 
-- it is at least 200 slots old (fresh curves are mostly bundled launches that
-  get dumped);
-- its real SOL reserves are between 2 and 80 SOL;
-- net SOL flowing in is at least 0.5 SOL, from at least 3 buys by at least
-  3 distinct wallets;
-- the price rose at least 3% over the window but no more than 150%, and sits
-  within 10% of the window high;
-- inflow accelerates: the newer half of the window brought in at least half
-  as much net SOL as the older half, and net inflow in the newer half is
-  positive.
+- price at least 3x its first recorded trade (up 200%);
+- net SOL flowing in since creation at least 0.3 SOL;
+- at least 20 distinct wallets bought since creation;
+- real SOL reserves between 2 and 80 SOL.
 
-First buy 0.05 SOL. While the position is up, the price stepped up from the
-last add, and net SOL still flows in, it adds 0.10 SOL at a time, up to
-0.40 SOL per coin. At most 5 open positions, at most 3 SOL at cost across
-them, so even losing every open position stays inside the 50% drawdown guard.
-At most 2 entries per curve, with a 150-slot cooldown after an exit.
+The buy is capped at 1% of the coin's real SOL reserves (the harness's size
+cap), so a thin coin takes less than the full stake. Chosen on the dev window
+with the kit's local replay (offline sweep): chasing every coin loses money,
+and buying after a run that few wallets drove loses money too; only a hard
+run on broad demand, bought once and exited fast, came out ahead on the dev
+window and on each of its four 6-hour slices.
 
 ## Exits (whole position, checked every batch)
 
+- Take profit: close value at 150% of cost.
 - Stop loss: close value below 80% of cost.
-- Trailing stop: once the close value reached 110% of cost, sell when it
-  falls 25% below its peak.
-- Take profit: close value at 250% of cost.
-- Fade: net SOL over the last 15 slots below -1 SOL.
-- Big sell: any single recorded sell of 3 SOL or more on the coin.
-- Time limit: held over 1500 slots and still below 105% of cost.
+- Trailing stop: once the close value reached 110% of cost, sell when the
+  value/cost multiple falls 25% below its peak multiple.
+- Time limit: held over 100 slots and still below 105% of cost.
 
 A curve that completes is closed by the replay itself. Close value is the
 bonding-curve sale proceeds for the whole holding, less the 1.25% curve fees
-and one transaction fee.
+and one transaction fee. The peak is tracked as a value/cost multiple, so a
+partial sale can never trip its own trailing stop.
 
 ## Guardrail pacing
 
