@@ -178,6 +178,16 @@ def close_value(tokens, vq, vt, tx_sol):
     return (tokens * vq / (vt + tokens) / LAMPORTS) * (1 - CURVE_FEE) - tx_sol
 
 
+def on_hello(state):
+    """Fail fast if the harness grants something this strategy does not assume."""
+    caps = state.hello["caps"]
+    assert caps["max_open_positions"] >= 1, "no open positions allowed"
+    assert caps["max_orders_per_batch"] >= 1, "no orders per batch allowed"
+    assert caps["shorts"] is False, "strategy never shorts"
+    assert caps["leverage"] is False, "strategy never uses leverage"
+    assert int(state.hello["capital"]["lamports"]) > 0, "no capital granted"
+
+
 def on_batch(state, batch):
     now = batch["slot"]
     # Our own fills (harness closes start with _ and are not ours).
@@ -249,11 +259,9 @@ def on_batch(state, batch):
         if mk is not None:
             vq = int(mk["virtual_quote_reserves"])
             vt = int(mk["virtual_token_reserves"])
-            rq = int(mk["real_quote_reserves"]) / LAMPORTS
         else:
             vq = curve.virtual_quote_reserves
             vt = curve.virtual_token_reserves
-            rq = curve.real_quote_reserves / LAMPORTS
         tokens = int(pos.token_amount)
         value = close_value(tokens, vq, vt, tx)
         cost = int(pos.cost_lamports) / LAMPORTS
@@ -407,4 +415,4 @@ def on_done(state, done):
 
 
 if __name__ == "__main__":
-    makefun_bot.run(on_batch, on_done=on_done)
+    makefun_bot.run(on_batch, on_hello=on_hello, on_done=on_done)
